@@ -1,0 +1,405 @@
+#!/usr/bin/env node
+/*
+ * OpenChamber PWA offline stopgap
+ *
+ * Keeps the loaded chat readable when the PWA loses its connection:
+ *  - the full-screen "OpenChamber isn't answering" cover becomes a compact top bar
+ *  - the mobile Web/PWA "Unable to reach server" dead-end is skipped
+ *  - a failed lazy-chunk import no longer reloads the page while the server is unreachable
+ *
+ * The patched UI is served from a new asset directory, because Vite's hashed
+ * assets are cached as immutable for a year. New URLs are the only reliable
+ * way to make an existing PWA pick the patched files up without clearing site data.
+ *
+ * Usage:
+ *   openchamber-pwa-offline             apply (or refresh) the patch
+ *   openchamber-pwa-offline --check     report whether it is applied
+ *   openchamber-pwa-offline --restore   remove it
+ *   openchamber-pwa-offline --dist DIR  target a different dist directory
+ *   openchamber-pwa-offline --help      show this text
+ *
+ * Re-run after `openchamber update`. This file is not part of OpenChamber.
+ */
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const crypto = require('node:crypto');
+const { execFileSync } = require('node:child_process');
+
+const TOOL_VERSION = '0.1.0';
+const PATCH_VERSION = '2';
+const MARK = 'OC_PWA_OFFLINE_PATCH';
+const CSS_ID = 'oc-pwa-offline-patch';
+
+const args = process.argv.slice(2);
+const getArg = (name) => {
+  const i = args.indexOf(name);
+  return i >= 0 ? args[i + 1] : null;
+};
+const hasArg = (name) => args.includes(name);
+const help = hasArg('--help') || hasArg('-h');
+const check = hasArg('--check');
+const restore = hasArg('--restore');
+const distArg = getArg('--dist');
+const stateArg = getArg('--state-dir');
+
+const stateDir = stateArg
+  ? path.resolve(stateArg)
+  : path.join(os.homedir(), '.local', 'state', 'openchamber-pwa-offline');
+const manifestPath = path.join(stateDir, 'state.json');
+
+const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex');
+
+const usage = () => `openchamber-pwa-offline ${TOOL_VERSION}
+
+Keeps the loaded OpenChamber PWA readable across connection drops.
+
+Usage:
+  openchamber-pwa-offline             apply (or refresh) the patch
+  openchamber-pwa-offline --check     report whether it is applied
+  openchamber-pwa-offline --restore   remove it
+  openchamber-pwa-offline --help      show this text
+
+Options:
+  --dist DIR       @openchamber/web/dist to patch (auto-detected by default)
+  --state-dir DIR  where backups and state.json are kept
+
+Environment:
+  OPENCHAMBER_DIST_DIR   same as --dist
+
+Re-run after \`openchamber update\`. This is a local stopgap, not part of OpenChamber.
+Upstream issue: https://github.com/openchamber/openchamber/issues/8263
+`;
+
+const findDist = () => {
+  if (distArg) return path.resolve(distArg);
+  if (process.env.OPENCHAMBER_DIST_DIR) return path.resolve(process.env.OPENCHAMBER_DIST_DIR);
+  const home = os.homedir();
+  const candidates = [
+    path.join(home, '.local', 'lib', 'node_modules', '@openchamber', 'web', 'dist'),
+    '/usr/local/lib/node_modules/@openchamber/web/dist',
+    '/usr/lib/node_modules/@openchamber/web/dist',
+    path.join(home, '.npm-global', 'lib', 'node_modules', '@openchamber', 'web', 'dist'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(path.join(candidate, 'index.html'))) return candidate;
+  }
+  try {
+    const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+    const root = execFileSync(npm, ['root', '-g'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    const candidate = path.join(root, '@openchamber', 'web', 'dist');
+    if (fs.existsSync(path.join(candidate, 'index.html'))) return candidate;
+  } catch {}
+  throw new Error('Could not find @openchamber/web/dist. Pass --dist <path>.');
+};
+
+const cssBlock = `<!-- ${MARK} (local stopgap; re-run after OpenChamber updates) -->
+<style id="${CSS_ID}">
+  /* Turn the full-screen connection cover into a compact, non-blocking bar. */
+  div[aria-labelledby="server-unavailable-title"] {
+    position: fixed !important;
+    inset: calc(6px + env(safe-area-inset-top, 0px)) max(8px, env(safe-area-inset-right, 0px)) auto max(8px, env(safe-area-inset-left, 0px)) !important;
+    width: auto !important;
+    height: auto !important;
+    z-index: 9998 !important;
+    pointer-events: none !important;
+    background: transparent !important;
+  }
+  div[aria-labelledby="server-unavailable-title"] > div {
+    display: block !important;
+    min-height: 0 !important;
+    height: auto !important;
+    overflow: visible !important;
+    background: transparent !important;
+  }
+  div[aria-labelledby="server-unavailable-title"] > div > div:nth-child(-n+3) {
+    display: none !important;
+  }
+  div[aria-labelledby="server-unavailable-title"] > div > div:nth-child(4) {
+    display: block !important;
+    width: 100% !important;
+  }
+  div[aria-labelledby="server-unavailable-title"] > div > div:nth-child(4) > div {
+    display: flex !important;
+    flex-direction: row !important;
+    flex-wrap: wrap !important;
+    align-items: center !important;
+    justify-content: flex-start !important;
+    width: 100% !important;
+    max-width: 34rem !important;
+    margin-inline: auto !important;
+    gap: 6px 8px !important;
+    padding: 9px 11px !important;
+    text-align: start !important;
+    border: 1px solid var(--border) !important;
+    border-radius: 14px !important;
+    background: var(--surface-elevated, var(--background)) !important;
+    box-shadow: 0 10px 30px rgb(0 0 0 / 0.28) !important;
+    pointer-events: auto !important;
+  }
+  div[aria-labelledby="server-unavailable-title"] > div > div:nth-child(4) > div > div:first-child {
+    flex: 1 1 100% !important;
+    min-width: 0 !important;
+  }
+  div[aria-labelledby="server-unavailable-title"] > div > div:nth-child(4) > div > div:first-child p {
+    display: none !important;
+  }
+  div[aria-labelledby="server-unavailable-title"] > div > div:nth-child(4) > div > div:first-child h1 {
+    font-size: 0.85rem !important;
+    line-height: 1.25 !important;
+    font-weight: 600 !important;
+  }
+  div[aria-labelledby="server-unavailable-title"] > div > div:nth-child(4) > div > div:nth-child(2) {
+    display: flex !important;
+    flex-direction: row !important;
+    flex-wrap: wrap !important;
+    gap: 6px !important;
+    width: auto !important;
+  }
+  div[aria-labelledby="server-unavailable-title"] > div > div:nth-child(4) > div > div:nth-child(2) > button {
+    width: auto !important;
+    flex: 0 1 auto !important;
+  }
+  div[aria-labelledby="server-unavailable-title"] > div > div:nth-child(4) > div > div:nth-child(3) {
+    flex: 1 1 100% !important;
+  }
+</style>`;
+
+const reloadFind = 'window.setTimeout(()=>{window.location.reload()},0)';
+const reloadReplace = 'window.setTimeout(()=>{const c=new AbortController;const t=setTimeout(()=>c.abort(),5000);fetch("/health",{cache:"no-store",signal:c.signal}).then(()=>{clearTimeout(t);window.location.reload()}).catch(()=>{clearTimeout(t)})},0)';
+
+const mobileFind = '}if(!r&&!Re){if(!V){';
+const mobileReplace = '}if(!r&&!Re&&!1){if(!V){';
+const nativeResumeFind = 'if(L&&(!rt||!r&&!Re)){';
+const nativeResumeReplace = 'if(L&&(!rt||!r&&!Re)&&!1){';
+
+const roleFind = '"alertdialog","aria-modal":"true"';
+const roleReplace = '"status","aria-modal":"false"';
+
+const readJson = (file) => {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+};
+
+const writeCow = (file, content) => {
+  try { fs.unlinkSync(file); } catch {}
+  fs.writeFileSync(file, content);
+};
+
+const listAssets = (assetsDir) => {
+  const entries = fs.readdirSync(assetsDir, { withFileTypes: true });
+  return entries.filter((entry) => entry.isFile() && !entry.name.startsWith('oc-offline-'));
+};
+
+const createOverlay = (distDir, overlayName) => {
+  const assetsDir = path.join(distDir, 'assets');
+  const overlayDir = path.join(assetsDir, overlayName);
+  if (fs.existsSync(overlayDir)) fs.rmSync(overlayDir, { recursive: true, force: true });
+  fs.mkdirSync(overlayDir, { recursive: true });
+  let linked = 0;
+  let copied = 0;
+  for (const entry of listAssets(assetsDir)) {
+    const src = path.join(assetsDir, entry.name);
+    const dst = path.join(overlayDir, entry.name);
+    try {
+      fs.linkSync(src, dst);
+      linked += 1;
+    } catch {
+      fs.copyFileSync(src, dst);
+      copied += 1;
+    }
+  }
+  return { overlayDir, linked, copied };
+};
+
+const updateMapDeps = (overlayDir, overlayName) => {
+  let touched = 0;
+  for (const name of fs.readdirSync(overlayDir)) {
+    if (!name.endsWith('.js')) continue;
+    const file = path.join(overlayDir, name);
+    const source = fs.readFileSync(file, 'utf8');
+    if (!/["']assets\//.test(source)) continue;
+    const next = source.replace(/(["'])assets\/(?!oc-offline-)/g, `$1assets/${overlayName}/`);
+    if (next !== source) {
+      writeCow(file, next);
+      touched += 1;
+    }
+  }
+  return touched;
+};
+
+const patchOne = (overlayDir, pattern, transforms) => {
+  const name = fs.readdirSync(overlayDir).find((entry) => pattern.test(entry));
+  if (!name) throw new Error(`Could not find ${pattern} in ${overlayDir}`);
+  const file = path.join(overlayDir, name);
+  let source = fs.readFileSync(file, 'utf8');
+  if (source.includes(`/*${MARK}*/`)) return name;
+  for (const [find, replace] of transforms) {
+    if (!source.includes(find)) throw new Error(`${name} does not contain the expected code; OpenChamber may have changed`);
+    source = source.replace(find, replace);
+  }
+  source = `/*${MARK}*/${source}`;
+  writeCow(file, source);
+  return name;
+};
+
+const patchHtml = (file, overlayName) => {
+  if (!fs.existsSync(file)) return null;
+  let source = fs.readFileSync(file, 'utf8');
+  const wasPatched = source.includes(CSS_ID);
+  source = source.replace(/\/assets\/(?:oc-offline-[^/]+\/)?/g, `/assets/${overlayName}/`);
+  if (!wasPatched) source = source.replace('</head>', `${cssBlock}\n</head>`);
+  fs.writeFileSync(file, source);
+  return { wasPatched };
+};
+
+const apply = () => {
+  const distDir = findDist();
+  const assetsDir = path.join(distDir, 'assets');
+  if (!fs.existsSync(assetsDir)) throw new Error(`No assets directory in ${distDir}`);
+  const pkgPath = path.join(distDir, '..', 'package.json');
+  const pkg = readJson(pkgPath);
+  const pkgVersion = (pkg && pkg.version) || 'unknown';
+  const fingerprint = sha256([
+    PATCH_VERSION,
+    cssBlock,
+    reloadFind,
+    reloadReplace,
+    mobileFind,
+    mobileReplace,
+    nativeResumeFind,
+    nativeResumeReplace,
+    roleFind,
+    roleReplace,
+  ].join('\n')).slice(0, 8);
+  const overlayName = `oc-offline-${pkgVersion}-${fingerprint}`;
+  const overlayDir = path.join(assetsDir, overlayName);
+
+  let created = false;
+  let linked = 0;
+  let copied = 0;
+  if (!fs.existsSync(path.join(overlayDir, '.complete'))) {
+    const result = createOverlay(distDir, overlayName);
+    linked = result.linked;
+    copied = result.copied;
+    created = true;
+  }
+
+  const touched = updateMapDeps(overlayDir, overlayName);
+  const roleFile = patchOne(overlayDir, /^ServerUnavailableScreen-.*\.js$/, [[roleFind, roleReplace]]);
+  const mobileFile = patchOne(overlayDir, /^renderMobileApp-.*\.js$/, [[mobileFind, mobileReplace], [nativeResumeFind, nativeResumeReplace]]);
+  const reloadFile = patchOne(overlayDir, /^katex\.min-.*\.js$/, [[reloadFind, reloadReplace]]);
+  fs.writeFileSync(path.join(overlayDir, '.complete'), `${PATCH_VERSION}\n`);
+
+  const previous = readJson(manifestPath) || {};
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const backups = { ...(previous.htmlBackups || {}) };
+  const htmlPatch = {};
+  for (const name of ['index.html', 'mobile.html', 'mini-chat.html']) {
+    const file = path.join(distDir, name);
+    if (!fs.existsSync(file)) continue;
+    const current = fs.readFileSync(file, 'utf8');
+    if (!current.includes(CSS_ID)) {
+      const backupPath = path.join(stateDir, 'backups', stamp, name);
+      fs.mkdirSync(path.dirname(backupPath), { recursive: true });
+      fs.copyFileSync(file, backupPath);
+      backups[name] = backupPath;
+    }
+    const result = patchHtml(file, overlayName);
+    if (result) htmlPatch[name] = sha256(fs.readFileSync(file));
+  }
+
+  fs.mkdirSync(stateDir, { recursive: true });
+  const manifest = {
+    schema: 1,
+    toolVersion: TOOL_VERSION,
+    patchVersion: PATCH_VERSION,
+    appliedAt: new Date().toISOString(),
+    distDir,
+    packageVersion: pkgVersion,
+    overlayName,
+    overlayDir,
+    htmlBackups: backups,
+    htmlPatchedHashes: htmlPatch,
+    files: { roleFile, mobileFile, reloadFile },
+  };
+  fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+
+  console.log('OpenChamber PWA offline stopgap applied.');
+  console.log(`  dist:      ${distDir}`);
+  console.log(`  assets:    assets/${overlayName}`);
+  console.log(`  overlay:   ${created ? `created (${linked} linked, ${copied} copied)` : 'reused'}${touched ? `, ${touched} preload maps updated` : ''}`);
+  console.log(`  patched:   ${roleFile}, ${mobileFile}, ${reloadFile}`);
+  console.log(`  html:      ${Object.keys(htmlPatch).join(', ') || 'none'}`);
+  console.log(`  restore:   ${process.argv[1]} --restore`);
+  console.log('');
+  console.log('Close and reopen the PWA (or fully reload it) to pick up the new assets.');
+  console.log('The first load after this downloads the JS again once; later loads are cached.');
+  console.log('Re-run this command after `openchamber update`.');
+};
+
+const checkPatch = () => {
+  const manifest = readJson(manifestPath);
+  if (!manifest) {
+    console.log('Not applied.');
+    process.exitCode = 1;
+    return;
+  }
+  const overlayReady = Boolean(manifest.overlayDir)
+    && fs.existsSync(path.join(manifest.overlayDir, '.complete'));
+  const htmlFiles = ['index.html', 'mobile.html', 'mini-chat.html']
+    .map((name) => path.join(manifest.distDir, name))
+    .filter((file) => fs.existsSync(file));
+  const htmlReady = htmlFiles.length > 0
+    && htmlFiles.every((file) => fs.readFileSync(file, 'utf8').includes(CSS_ID));
+  if (overlayReady && htmlReady) {
+    console.log(`Applied (${manifest.overlayName}).`);
+    console.log(`  dist:    ${manifest.distDir}`);
+    console.log(`  applied: ${manifest.appliedAt}`);
+    return;
+  }
+  console.log('Incomplete: files or the overlay changed since it was applied.');
+  console.log('Run without flags to re-apply, or --restore to remove what is left.');
+  process.exitCode = 1;
+};
+
+const restorePatch = () => {
+  const manifest = readJson(manifestPath);
+  if (!manifest) {
+    console.log('No applied patch found.');
+    return;
+  }
+  const { distDir, overlayDir, htmlBackups, htmlPatchedHashes } = manifest;
+  for (const [name, backup] of Object.entries(htmlBackups || {})) {
+    const file = path.join(distDir, name);
+    if (!fs.existsSync(file) || !fs.existsSync(backup)) continue;
+    const current = sha256(fs.readFileSync(file));
+    const expected = (htmlPatchedHashes || {})[name];
+    if (expected && current !== expected) {
+      console.warn(`Skipping ${name}: it changed since the patch was applied.`);
+      continue;
+    }
+    fs.copyFileSync(backup, file);
+    console.log(`Restored ${file}`);
+  }
+  if (overlayDir && fs.existsSync(overlayDir)) {
+    fs.rmSync(overlayDir, { recursive: true, force: true });
+    console.log(`Removed ${overlayDir}`);
+  }
+  fs.rmSync(manifestPath, { force: true });
+  console.log('Restore complete. Reload the PWA.');
+};
+
+try {
+  if (help) console.log(usage());
+  else if (check) checkPatch();
+  else if (restore) restorePatch();
+  else apply();
+} catch (error) {
+  console.error(`openchamber-pwa-offline: ${error.message}`);
+  process.exitCode = 1;
+}
