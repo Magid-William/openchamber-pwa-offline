@@ -8,7 +8,7 @@ When the OpenChamber PWA loses its connection, `ServerUnavailableScreen` mounts 
 
 On the mobile web surface there is a second path: after the connection verdict stops being `reconnecting`, the mobile renderer returns a full-screen "Unable to reach server" page instead of the app tree.
 
-A third, separate annoyance comes from the lazy-chunk helper: if a dynamic `import()` fails while offline, it calls `window.location.reload()`. On an installed iOS PWA that can land on WebKit's own **Reload** page.
+A third, separate annoyance comes from the lazy-chunk helper: on older versions, if a dynamic `import()` fails while offline, it calls `window.location.reload()`. On an installed iOS PWA that can land on WebKit's own **Reload** page. OpenChamber `2.9.1` retries the import and then leaves the view in place, so the script detects that and skips this third change.
 
 ## Why a new asset directory
 
@@ -71,9 +71,9 @@ and the resume/connect branch:
 
 With the branch unreachable, the component falls through to the normal app render. The transcript cache and the app shell remain available. A page that never connected still has its own earlier guards.
 
-### 3. Chunk-failure reload
+### 3. Chunk-failure reload (only where it still exists)
 
-File: `katex.min-*.js` (the shared `h8` helper)
+File: `katex.min-*.js` (the shared helper)
 
 ```diff
 - window.setTimeout(() => { window.location.reload() }, 0)
@@ -87,6 +87,20 @@ File: `katex.min-*.js` (the shared `h8` helper)
 ```
 
 If the server is reachable, recovery still reloads. If it is not, the page stays where it is instead of navigating to a browser error page.
+
+OpenChamber `2.9.1` replaced this with an internal retry (`om` / `ose` / `DP`) that does not reload the page, so this string is absent. The script reports `not needed on this version` instead of failing.
+
+## Re-applying after an update
+
+The installed `dist` is replaced wholesale by `openchamber update`. The tool can install a systemd user hook:
+
+- `openchamber-pwa-offline.service` is a oneshot that runs the installed command with `--quiet`;
+- `openchamber-pwa-offline.path` watches `<dist>/index.html` and `<dist>/assets` and starts the service when either changes;
+- the service is also enabled at login, so the current install is patched after a reboot.
+
+The service waits a few seconds before patching so a running package install can settle, and `apply()` is a no-op when the files already match (it only writes changed files). That also stops the path watcher from looping on its own writes.
+
+`--install-hook` first applies the patch, then enables both units. `--remove-hook` only removes the units; `--restore` still removes the patch itself.
 
 ## State and restore
 

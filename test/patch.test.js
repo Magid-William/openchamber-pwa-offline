@@ -13,7 +13,7 @@ const originalHtml = '<!doctype html><html><head><title>fixture</title></head><b
   + '<script type="module" src="/assets/main-abc.js"></script>'
   + '</body></html>';
 
-function makeFixture() {
+function makeFixture({ legacyReload = true } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ocpo-'));
   const dist = path.join(root, 'dist');
   const assets = path.join(dist, 'assets');
@@ -38,7 +38,9 @@ function makeFixture() {
   );
   fs.writeFileSync(
     path.join(assets, 'katex.min-test.js'),
-    'function reload(){window.setTimeout(()=>{window.location.reload()},0)}\n',
+    legacyReload
+      ? 'function reload(){window.setTimeout(()=>{window.location.reload()},0)}\n'
+      : 'const retry=[/ChunkLoadError/i];function load(e){return e().catch(t=>{throw t})}\n',
   );
   return { root, dist, assets, state: path.join(root, 'state') };
 }
@@ -64,6 +66,7 @@ test('applies, checks, is idempotent, and restores', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(fixture.state, 'state.json'), 'utf8'));
   assert.match(manifest.overlayName, /^oc-offline-9\.9\.9-[0-9a-f]{8}$/);
   assert.equal(manifest.packageVersion, '9.9.9');
+  assert.equal(manifest.files.reloadApplied, true);
 
   const overlay = path.join(fixture.assets, manifest.overlayName);
   assert.ok(fs.existsSync(path.join(overlay, '.complete')));
@@ -117,6 +120,23 @@ test('applies, checks, is idempotent, and restores', () => {
   const after = run(fixture, ['--check']);
   assert.equal(after.status, 1);
   assert.match(after.stdout, /Not applied/);
+});
+
+test('applies when the newer chunk retry has no reload to guard', () => {
+  const fixture = makeFixture({ legacyReload: false });
+
+  const applied = run(fixture);
+  assert.equal(applied.status, 0, applied.stderr);
+  assert.match(applied.stdout, /not needed on this version/);
+
+  const manifest = JSON.parse(fs.readFileSync(path.join(fixture.state, 'state.json'), 'utf8'));
+  assert.equal(manifest.files.reloadFile, 'katex.min-test.js');
+  assert.equal(manifest.files.reloadApplied, false);
+
+  const overlay = path.join(fixture.assets, manifest.overlayName);
+  const reload = fs.readFileSync(path.join(overlay, 'katex.min-test.js'), 'utf8');
+  assert.doesNotMatch(reload, /OC_PWA_OFFLINE_PATCH/);
+  assert.match(fs.readFileSync(path.join(fixture.dist, 'index.html'), 'utf8'), /id="oc-pwa-offline-patch"/);
 });
 
 test('refuses to patch when the expected upstream code is missing', () => {

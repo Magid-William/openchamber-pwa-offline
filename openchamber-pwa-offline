@@ -12,13 +12,17 @@
  * way to make an existing PWA pick the patched files up without clearing site data.
  *
  * Usage:
- *   openchamber-pwa-offline             apply (or refresh) the patch
- *   openchamber-pwa-offline --check     report whether it is applied
- *   openchamber-pwa-offline --restore   remove it
- *   openchamber-pwa-offline --dist DIR  target a different dist directory
- *   openchamber-pwa-offline --help      show this text
+ *   openchamber-pwa-offline                  apply (or refresh) the patch
+ *   openchamber-pwa-offline --check          report whether it is applied
+ *   openchamber-pwa-offline --restore        remove it
+ *   openchamber-pwa-offline --install-hook   re-apply automatically after updates (systemd --user)
+ *   openchamber-pwa-offline --remove-hook    remove that hook
+ *   openchamber-pwa-offline --hook-status    report whether the hook is installed
+ *   openchamber-pwa-offline --dist DIR       target a different dist directory
+ *   openchamber-pwa-offline --help           show this text
  *
- * Re-run after `openchamber update`. This file is not part of OpenChamber.
+ * Re-run after `openchamber update`, or install the hook once and let it do that.
+ * This file is not part of OpenChamber.
  */
 'use strict';
 
@@ -26,10 +30,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 
-const TOOL_VERSION = '0.1.0';
-const PATCH_VERSION = '2';
+const TOOL_VERSION = '0.2.0';
+const PATCH_VERSION = '3';
 const MARK = 'OC_PWA_OFFLINE_PATCH';
 const CSS_ID = 'oc-pwa-offline-patch';
 
@@ -42,6 +46,10 @@ const hasArg = (name) => args.includes(name);
 const help = hasArg('--help') || hasArg('-h');
 const check = hasArg('--check');
 const restore = hasArg('--restore');
+const wantInstallHook = hasArg('--install-hook');
+const wantRemoveHook = hasArg('--remove-hook');
+const wantHookStatus = hasArg('--hook-status');
+const quiet = hasArg('--quiet');
 const distArg = getArg('--dist');
 const stateArg = getArg('--state-dir');
 
@@ -50,6 +58,12 @@ const stateDir = stateArg
   : path.join(os.homedir(), '.local', 'state', 'openchamber-pwa-offline');
 const manifestPath = path.join(stateDir, 'state.json');
 
+const systemdDir = path.join(os.homedir(), '.config', 'systemd', 'user');
+const serviceName = 'openchamber-pwa-offline.service';
+const pathUnitName = 'openchamber-pwa-offline.path';
+const servicePath = path.join(systemdDir, serviceName);
+const pathUnitPath = path.join(systemdDir, pathUnitName);
+
 const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex');
 
 const usage = () => `openchamber-pwa-offline ${TOOL_VERSION}
@@ -57,19 +71,25 @@ const usage = () => `openchamber-pwa-offline ${TOOL_VERSION}
 Keeps the loaded OpenChamber PWA readable across connection drops.
 
 Usage:
-  openchamber-pwa-offline             apply (or refresh) the patch
-  openchamber-pwa-offline --check     report whether it is applied
-  openchamber-pwa-offline --restore   remove it
-  openchamber-pwa-offline --help      show this text
+  openchamber-pwa-offline                  apply (or refresh) the patch
+  openchamber-pwa-offline --check          report whether it is applied
+  openchamber-pwa-offline --restore        remove it
+  openchamber-pwa-offline --install-hook   re-apply automatically after updates (systemd --user)
+  openchamber-pwa-offline --remove-hook    remove that hook
+  openchamber-pwa-offline --hook-status    report whether the hook is installed
+  openchamber-pwa-offline --help           show this text
 
 Options:
   --dist DIR       @openchamber/web/dist to patch (auto-detected by default)
   --state-dir DIR  where backups and state.json are kept
+  --quiet          only print errors (used by the update hook)
 
 Environment:
   OPENCHAMBER_DIST_DIR   same as --dist
 
-Re-run after \`openchamber update\`. This is a local stopgap, not part of OpenChamber.
+The hook installs a systemd user path unit that watches the installed dist and
+re-applies the patch whenever \`openchamber update\` replaces it.
+This is a local stopgap, not part of OpenChamber.
 Upstream issue: https://github.com/openchamber/openchamber/issues/8263
 `;
 
@@ -190,6 +210,14 @@ const writeCow = (file, content) => {
   fs.writeFileSync(file, content);
 };
 
+const writeIfChanged = (file, content) => {
+  try {
+    if (fs.readFileSync(file, 'utf8') === content) return false;
+  } catch {}
+  writeCow(file, content);
+  return true;
+};
+
 const listAssets = (assetsDir) => {
   const entries = fs.readdirSync(assetsDir, { withFileTypes: true });
   return entries.filter((entry) => entry.isFile() && !entry.name.startsWith('oc-offline-'));
@@ -225,11 +253,30 @@ const updateMapDeps = (overlayDir, overlayName) => {
     if (!/["']assets\//.test(source)) continue;
     const next = source.replace(/(["'])assets\/(?!oc-offline-)/g, `$1assets/${overlayName}/`);
     if (next !== source) {
-      writeCow(file, next);
+      writeIfChanged(file, next);
       touched += 1;
     }
   }
   return touched;
+};
+
+const overlayIsComplete = (assetsDir, overlayDir) => {
+  if (!fs.existsSync(path.join(overlayDir, '.complete'))) return false;
+  for (const entry of listAssets(assetsDir)) {
+    if (!fs.existsSync(path.join(overlayDir, entry.name))) return false;
+  }
+  return true;
+};
+
+const removeStaleOverlays = (assetsDir, keepName) => {
+  let removed = 0;
+  for (const entry of fs.readdirSync(assetsDir, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !entry.name.startsWith('oc-offline-')) continue;
+    if (entry.name === keepName) continue;
+    fs.rmSync(path.join(assetsDir, entry.name), { recursive: true, force: true });
+    removed += 1;
+  }
+  return removed;
 };
 
 const patchOne = (overlayDir, pattern, transforms) => {
@@ -243,8 +290,19 @@ const patchOne = (overlayDir, pattern, transforms) => {
     source = source.replace(find, replace);
   }
   source = `/*${MARK}*/${source}`;
-  writeCow(file, source);
+  writeIfChanged(file, source);
   return name;
+};
+
+const patchReload = (overlayDir) => {
+  const name = fs.readdirSync(overlayDir).find((entry) => /^katex\.min-.*\.js$/.test(entry));
+  if (!name) return { file: null, applied: false };
+  const file = path.join(overlayDir, name);
+  const source = fs.readFileSync(file, 'utf8');
+  if (source.includes(`/*${MARK}*/`)) return { file: name, applied: true };
+  if (!source.includes(reloadFind)) return { file: name, applied: false };
+  writeIfChanged(file, `/*${MARK}*/${source.replace(reloadFind, reloadReplace)}`);
+  return { file: name, applied: true };
 };
 
 const patchHtml = (file, overlayName) => {
@@ -253,8 +311,8 @@ const patchHtml = (file, overlayName) => {
   const wasPatched = source.includes(CSS_ID);
   source = source.replace(/\/assets\/(?:oc-offline-[^/]+\/)?/g, `/assets/${overlayName}/`);
   if (!wasPatched) source = source.replace('</head>', `${cssBlock}\n</head>`);
-  fs.writeFileSync(file, source);
-  return { wasPatched };
+  const changed = writeIfChanged(file, source);
+  return { wasPatched, changed };
 };
 
 const apply = () => {
@@ -282,7 +340,7 @@ const apply = () => {
   let created = false;
   let linked = 0;
   let copied = 0;
-  if (!fs.existsSync(path.join(overlayDir, '.complete'))) {
+  if (!overlayIsComplete(assetsDir, overlayDir)) {
     const result = createOverlay(distDir, overlayName);
     linked = result.linked;
     copied = result.copied;
@@ -292,7 +350,7 @@ const apply = () => {
   const touched = updateMapDeps(overlayDir, overlayName);
   const roleFile = patchOne(overlayDir, /^ServerUnavailableScreen-.*\.js$/, [[roleFind, roleReplace]]);
   const mobileFile = patchOne(overlayDir, /^renderMobileApp-.*\.js$/, [[mobileFind, mobileReplace], [nativeResumeFind, nativeResumeReplace]]);
-  const reloadFile = patchOne(overlayDir, /^katex\.min-.*\.js$/, [[reloadFind, reloadReplace]]);
+  const reload = patchReload(overlayDir);
   fs.writeFileSync(path.join(overlayDir, '.complete'), `${PATCH_VERSION}\n`);
 
   const previous = readJson(manifestPath) || {};
@@ -313,6 +371,8 @@ const apply = () => {
     if (result) htmlPatch[name] = sha256(fs.readFileSync(file));
   }
 
+  const staleOverlays = removeStaleOverlays(assetsDir, overlayName);
+
   fs.mkdirSync(stateDir, { recursive: true });
   const manifest = {
     schema: 1,
@@ -325,21 +385,30 @@ const apply = () => {
     overlayDir,
     htmlBackups: backups,
     htmlPatchedHashes: htmlPatch,
-    files: { roleFile, mobileFile, reloadFile },
+    files: {
+      roleFile,
+      mobileFile,
+      reloadFile: reload.file,
+      reloadApplied: reload.applied,
+    },
   };
   fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
 
+  if (quiet) return;
   console.log('OpenChamber PWA offline stopgap applied.');
   console.log(`  dist:      ${distDir}`);
   console.log(`  assets:    assets/${overlayName}`);
-  console.log(`  overlay:   ${created ? `created (${linked} linked, ${copied} copied)` : 'reused'}${touched ? `, ${touched} preload maps updated` : ''}`);
-  console.log(`  patched:   ${roleFile}, ${mobileFile}, ${reloadFile}`);
+  console.log(`  overlay:   ${created ? `created (${linked} linked, ${copied} copied)` : 'reused'}${touched ? `, ${touched} preload maps updated` : ''}${staleOverlays ? `, ${staleOverlays} stale removed` : ''}`);
+  const reloadLabel = reload.file
+    ? `${reload.file}${reload.applied ? '' : ' (not needed on this version)'}`
+    : 'none';
+  console.log(`  patched:   ${roleFile}, ${mobileFile}, ${reloadLabel}`);
   console.log(`  html:      ${Object.keys(htmlPatch).join(', ') || 'none'}`);
   console.log(`  restore:   ${process.argv[1]} --restore`);
   console.log('');
   console.log('Close and reopen the PWA (or fully reload it) to pick up the new assets.');
   console.log('The first load after this downloads the JS again once; later loads are cached.');
-  console.log('Re-run this command after `openchamber update`.');
+  console.log('Run `openchamber-pwa-offline --install-hook` to re-apply automatically after updates.');
 };
 
 const checkPatch = () => {
@@ -394,8 +463,92 @@ const restorePatch = () => {
   console.log('Restore complete. Reload the PWA.');
 };
 
+const unitArg = (value) => (/[\s"\\]/.test(value) ? `"${value.replace(/(["\\])/g, '\\$1')}"` : value);
+
+const systemctl = (args, { ignoreFailure = false } = {}) => {
+  const result = spawnSync('systemctl', ['--user', ...args], { encoding: 'utf8' });
+  if (result.error) throw new Error(`systemctl --user ${args[0]}: ${result.error.message}`);
+  if (result.status !== 0 && !ignoreFailure) {
+    const detail = (result.stderr || result.stdout || `exited ${result.status}`).trim();
+    throw new Error(`systemctl --user ${args.join(' ')}: ${detail}`);
+  }
+  return result;
+};
+
+const installHook = () => {
+  if (process.platform !== 'linux') {
+    throw new Error('--install-hook currently supports Linux with systemd --user; run the tool again after each update on this system.');
+  }
+  const distDir = findDist();
+  apply();
+  const scriptPath = path.resolve(process.argv[1]);
+  const sleepPath = fs.existsSync('/usr/bin/sleep') ? '/usr/bin/sleep' : '/bin/sleep';
+  const runtimeEnv = process.env.LD_LIBRARY_PATH
+    ? `Environment=${unitArg(`LD_LIBRARY_PATH=${process.env.LD_LIBRARY_PATH}`)}\n`
+    : '';
+  fs.mkdirSync(systemdDir, { recursive: true });
+  fs.writeFileSync(servicePath, `[Unit]
+Description=Apply the OpenChamber PWA offline patch
+
+[Service]
+Type=oneshot
+${runtimeEnv}ExecStartPre=-${sleepPath} 3
+ExecStart=${unitArg(process.execPath)} ${unitArg(scriptPath)} --dist ${unitArg(distDir)} --quiet
+
+[Install]
+WantedBy=default.target
+`);
+  fs.writeFileSync(pathUnitPath, `[Unit]
+Description=Re-apply the OpenChamber PWA offline patch when OpenChamber changes
+
+[Path]
+PathChanged=${path.join(distDir, 'index.html')}
+PathChanged=${path.join(distDir, 'assets')}
+Unit=${serviceName}
+
+[Install]
+WantedBy=default.target
+`);
+  systemctl(['daemon-reload']);
+  systemctl(['enable', '--now', pathUnitName]);
+  systemctl(['enable', '--now', serviceName]);
+  console.log('');
+  console.log('Update hook installed.');
+  console.log(`  service: ${servicePath}`);
+  console.log(`  watcher: ${pathUnitPath}`);
+  console.log(`  watches: ${path.join(distDir, 'index.html')}`);
+  console.log('');
+  console.log('The patch now re-applies when OpenChamber is updated or its dist changes.');
+  console.log('Check it with `openchamber-pwa-offline --hook-status`, remove it with `--remove-hook`.');
+};
+
+const removeHook = () => {
+  for (const unit of [pathUnitName, serviceName]) {
+    systemctl(['disable', '--now', unit], { ignoreFailure: true });
+  }
+  fs.rmSync(servicePath, { force: true });
+  fs.rmSync(pathUnitPath, { force: true });
+  systemctl(['daemon-reload'], { ignoreFailure: true });
+  console.log('Update hook removed. The applied patch was left in place; use --restore to remove that too.');
+};
+
+const printHookStatus = () => {
+  const enabled = spawnSync('systemctl', ['--user', 'is-enabled', serviceName], { encoding: 'utf8' });
+  const active = spawnSync('systemctl', ['--user', 'is-active', pathUnitName], { encoding: 'utf8' });
+  const installed = fs.existsSync(servicePath) && fs.existsSync(pathUnitPath);
+  const enabledText = enabled.status === 0 ? (enabled.stdout || '').trim() : 'not installed';
+  const activeText = active.status === 0 ? (active.stdout || '').trim() : 'not running';
+  console.log(`Hook: ${installed ? 'installed' : 'not installed'}`);
+  console.log(`  service: ${enabledText}`);
+  console.log(`  watcher: ${activeText}`);
+  if (installed) console.log(`  files:   ${servicePath}, ${pathUnitPath}`);
+};
+
 try {
   if (help) console.log(usage());
+  else if (wantInstallHook) installHook();
+  else if (wantRemoveHook) removeHook();
+  else if (wantHookStatus) printHookStatus();
   else if (check) checkPatch();
   else if (restore) restorePatch();
   else apply();

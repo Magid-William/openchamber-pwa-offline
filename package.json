@@ -1,6 +1,6 @@
 {
   "name": "openchamber-pwa-offline",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Keep the loaded OpenChamber PWA readable when the connection drops",
   "license": "MIT",
   "author": "Magid William",

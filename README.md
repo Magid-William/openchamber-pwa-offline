@@ -8,16 +8,16 @@ This is not part of OpenChamber and is not the upstream fix. The durable fix is 
 
 1. The full-screen connection cover becomes a compact top bar. The transcript underneath stays scrollable and selectable, and the existing **Restart / Check again / Copy logs** actions remain.
 2. The mobile web "Unable to reach server" dead-end is skipped, so the app shell is not replaced by that page.
-3. A failed lazy-chunk import no longer blindly calls `window.location.reload()`. It only reloads if `/health` answers within 5 seconds; otherwise you stay where you are instead of landing on WebKit's **Reload** page.
+3. On versions that still reload the page after a failed lazy-chunk import, the reload is guarded by a `/health` check: reload only if the server answers within 5 seconds, otherwise stay where you are. OpenChamber `2.9.1` already retries chunk imports without reloading, so this part is skipped there and the script says so.
 
 Sending is not queued. This protects reading and the open view; it does not make offline sends work.
 
 ## Tested against
 
-- OpenChamber `2.9.0` (`@openchamber/web`), PWA served from the same origin.
+- OpenChamber `2.9.0` and `2.9.1` (`@openchamber/web`), PWA served from the same origin.
 - Node.js 20+.
 
-It fails safely when the upstream bundle no longer contains the expected code: the script refuses with a message instead of half-patching. That is likely after an OpenChamber update; re-run it against the new version.
+It fails safely when the upstream bundle no longer contains the expected code: the script refuses with a message instead of half-patching. That is likely after an OpenChamber update; re-run it against the new version, or install the update hook below.
 
 ## Install
 
@@ -70,6 +70,25 @@ The script detects the installed `dist` automatically. If yours lives elsewhere:
 ```bash
 openchamber-pwa-offline --dist /path/to/@openchamber/web/dist
 ```
+
+## Keep it applied after updates (hook)
+
+On Linux with `systemd --user`, install the hook once:
+
+```bash
+openchamber-pwa-offline --install-hook
+```
+
+It creates `openchamber-pwa-offline.service` plus a `openchamber-pwa-offline.path` watcher under `~/.config/systemd/user/`. The watcher reacts when `openchamber update` (or any reinstall) replaces the installed `dist/index.html` or `dist/assets`, waits a moment for the install to settle, and re-applies the patch. It also applies once at login, so a reboot cannot leave the patch behind.
+
+Check and remove it:
+
+```bash
+openchamber-pwa-offline --hook-status
+openchamber-pwa-offline --remove-hook   # removes the hook; --restore removes the patch
+```
+
+The hook calls the installed command at its current path, so keep `openchamber-pwa-offline` installed (for example in `~/.local/bin/`) rather than moving it around. On systems without `systemd --user`, run the command again after each update instead.
 
 ## How it works
 
