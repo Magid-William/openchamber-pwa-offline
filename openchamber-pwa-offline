@@ -467,7 +467,10 @@ const unitArg = (value) => (/[\s"\\]/.test(value) ? `"${value.replace(/(["\\])/g
 
 const systemctl = (args, { ignoreFailure = false } = {}) => {
   const result = spawnSync('systemctl', ['--user', ...args], { encoding: 'utf8' });
-  if (result.error) throw new Error(`systemctl --user ${args[0]}: ${result.error.message}`);
+  if (result.error) {
+    if (ignoreFailure) return result;
+    throw new Error(`systemctl --user ${args[0]}: ${result.error.message}`);
+  }
   if (result.status !== 0 && !ignoreFailure) {
     const detail = (result.stderr || result.stdout || `exited ${result.status}`).trim();
     throw new Error(`systemctl --user ${args.join(' ')}: ${detail}`);
